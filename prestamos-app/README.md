@@ -160,7 +160,34 @@ celular o desde WhatsApp Web en la compu.
 
 Si el préstamo es en cuotas, ese total se reparte en partes iguales entre la
 cantidad de cuotas, armando automáticamente las fechas según la frecuencia
-elegida (semanal, quincenal o mensual).
+elegida (diaria, semanal, quincenal o mensual).
+
+---
+
+## Pagos parciales
+
+Al registrar el pago de una cuota, si la persona no pagó el total, podés
+ingresar cuánto pagó. La cuota queda marcada como "parcial" (se ve en
+naranja cuánto pagó y cuánto le falta) hasta que se termine de cancelar. Los
+totales de "por cobrar" en Inicio y en cada cliente ya descuentan lo que se
+pagó parcialmente.
+
+## Modificar / renegociar un préstamo
+
+Desde el detalle de un préstamo activo (pestaña Préstamos, o tocando un
+préstamo desde la ficha de un cliente) hay un botón **"✏️ Modificar"**. Sirve
+para cuando cambian las condiciones con el cliente — por ejemplo, pasar un
+préstamo pactado a 6 semanas a 4 cuotas mensuales. Ahí elegís la nueva
+cantidad de cuotas, la frecuencia y el interés, y el sistema:
+
+- Deja intactas las cuotas que ya se pagaron (y lo ya cobrado de una parcial).
+- Calcula el interés nuevo solo sobre el saldo de capital que todavía falta
+  cobrar.
+- Reemplaza las cuotas pendientes por las nuevas, con sus fechas y montos.
+
+Las cuotas viejas que quedaron reemplazadas se ven en gris como
+"Renegociada" (quedan de historial, no se borran ni se pueden volver a
+cobrar).
 
 ---
 
