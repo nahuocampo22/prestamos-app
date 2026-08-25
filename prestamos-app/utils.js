@@ -24,7 +24,8 @@ function sumarMeses(fechaISO, meses) {
 function generarFechasCuotas(fechaInicio, numCuotas, frecuencia) {
   const fechas = [];
   for (let i = 1; i <= numCuotas; i++) {
-    if (frecuencia === 'semanal') fechas.push(sumarDias(fechaInicio, 7 * i));
+    if (frecuencia === 'diaria') fechas.push(sumarDias(fechaInicio, i));
+    else if (frecuencia === 'semanal') fechas.push(sumarDias(fechaInicio, 7 * i));
     else if (frecuencia === 'quincenal') fechas.push(sumarDias(fechaInicio, 15 * i));
     else if (frecuencia === 'mensual') fechas.push(sumarMeses(fechaInicio, i));
     else fechas.push(fechaInicio); // 'unico'
@@ -34,6 +35,10 @@ function generarFechasCuotas(fechaInicio, numCuotas, frecuencia) {
 
 // Calcula el estado visual de una cuota pendiente segun su fecha de vencimiento
 function estadoCuota(cuota, hoy = hoyISO()) {
+  // Una cuota queda "cancelada" cuando el prestamo se modifica/renegocia y esa
+  // cuota se reemplaza por las nuevas condiciones (ver server.js, endpoint
+  // /api/prestamos/:id/modificar). No es un pago, es historial.
+  if (cuota.estado === 'cancelada') return 'cancelada';
   if (cuota.estado === 'pagada') return 'pagada';
   if (cuota.fecha_vencimiento < hoy) return 'vencida';
   if (cuota.fecha_vencimiento === hoy) return 'hoy';
