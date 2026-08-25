@@ -44,9 +44,23 @@ function badgeEstadoCuota(estadoVisual) {
     proxima: ['Próxima', 'badge-proxima'],
     pendiente: ['Pendiente', 'badge-pendiente'],
     pagada: ['Pagada', 'badge-pagada'],
+    cancelada: ['Renegociada', 'badge-cancelado'],
   };
   const [txt, cls] = mapa[estadoVisual] || ['—', 'badge-pendiente'];
   return `<span class="badge ${cls}">${txt}</span>`;
+}
+
+// Linea chiquita que aparece debajo de una cuota cuando tiene un pago
+// parcial cargado (pagó algo pero todavía no cubrió el total de esa cuota).
+function infoParcial(c) {
+  const pagado = Number(c.monto_pagado) || 0;
+  if (pagado <= 0 || c.estado !== 'pendiente') return '';
+  const falta = Math.max(0, redondearCliente(Number(c.monto) - pagado));
+  return `<div class="texto-parcial">🟠 Pagó ${moneda(pagado)} · Falta ${moneda(falta)} para cancelarla</div>`;
+}
+
+function redondearCliente(n) {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 
 function badgeEstadoPrestamo(estado, tieneVencidas) {
@@ -116,10 +130,13 @@ document.getElementById('btn-ayuda').onclick = () => {
       <b>4. Mandá el recordatorio</b><br>Apretás "Recordar por WhatsApp" y se abre WhatsApp con el mensaje ya escrito, listo para enviar.
     </div>
     <div class="help-box" style="margin-bottom:10px">
-      <b>5. Marcá cuando te pagan</b><br>Apretás "Marcar como pagado" y listo, queda registrado.
+      <b>5. Marcá cuando te pagan</b><br>Apretás "Registrar pago" e ingresás cuánto pagó. Si pagó menos del total de la cuota, queda como "parcial" mostrando cuánto falta, hasta que se termine de cancelar.
+    </div>
+    <div class="help-box" style="margin-bottom:10px">
+      <b>6. Recibí pedidos de préstamo sin responder mensajes</b><br>En la pestaña "Solicitudes" tenés un link para compartir. Quien te pide un préstamo completa sus datos ahí, y vos solo entrás a aceptar o rechazar.
     </div>
     <div class="help-box">
-      <b>6. Recibí pedidos de préstamo sin responder mensajes</b><br>En la pestaña "Solicitudes" tenés un link para compartir. Quien te pide un préstamo completa sus datos ahí, y vos solo entrás a aceptar o rechazar.
+      <b>7. Modificá un préstamo si cambian las condiciones</b><br>Desde el detalle de un préstamo activo (pestaña Préstamos, o tocando un préstamo desde la ficha del cliente) apretás "✏️ Modificar" para cambiar la cantidad de cuotas, la frecuencia o el interés sobre lo que todavía falta pagar. Lo ya pagado no se toca.
     </div>
   `);
 };
@@ -203,7 +220,7 @@ async function renderInicio(app) {
     <div id="lista-vencimientos">${filas}</div>
   `;
 
-  cablearFilasVencimiento(app);
+  cablearFilasVencimiento(app, d.proximos_vencimientos);
 }
 
 function filaVencimiento(c) {
@@ -213,6 +230,7 @@ function filaVencimiento(c) {
         <div>
           <div class="item-nombre">${escapeHtml(c.cliente_nombre)}</div>
           <div class="item-sub">Vence: ${fechaFmt(c.fecha_vencimiento)}${c.numero ? ' · Cuota N°' + c.numero : ''}</div>
+          ${infoParcial(c)}
         </div>
         <div>
           <div class="item-monto">${moneda(c.monto)}</div>
@@ -221,18 +239,21 @@ function filaVencimiento(c) {
       </div>
       <div class="item-actions">
         <button class="btn btn-whatsapp btn-recordar" data-id="${c.id}">📲 Recordar por WhatsApp</button>
-        <button class="btn btn-exito btn-marcar-pagado" data-id="${c.id}">✅ Marcar como pagado</button>
+        <button class="btn btn-exito btn-marcar-pagado" data-id="${c.id}">💰 ${Number(c.monto_pagado) > 0 ? 'Completar pago' : 'Registrar pago'}</button>
       </div>
     </div>
   `;
 }
 
-function cablearFilasVencimiento(scope) {
+function cablearFilasVencimiento(scope, cuotas) {
   scope.querySelectorAll('.btn-recordar').forEach((btn) => {
     btn.onclick = () => recordarWhatsApp(btn.dataset.id);
   });
   scope.querySelectorAll('.btn-marcar-pagado').forEach((btn) => {
-    btn.onclick = () => marcarComoPagado(btn.dataset.id);
+    btn.onclick = () => {
+      const cuota = (cuotas || []).find((c) => String(c.id) === btn.dataset.id);
+      abrirPagarCuota(cuota, render);
+    };
   });
 }
 
@@ -245,18 +266,6 @@ async function recordarWhatsApp(cuotaId) {
   }
 }
 
-function marcarComoPagado(cuotaId) {
-  confirmarAccion('¿Confirmás que esta cuota fue pagada?', 'Sí, marcar como pagada', async () => {
-    try {
-      await api('PUT', `/api/cuotas/${cuotaId}/pagar`, {});
-      showToast('✅ Pago registrado');
-      await render();
-    } catch (err) {
-      showToast('⚠️ ' + err.message);
-    }
-  });
-}
-
 function deshacerPago(cuotaId) {
   confirmarAccion('¿Deshacer este pago y volver a marcarlo como pendiente?', 'Sí, deshacer', async () => {
     try {
@@ -267,6 +276,45 @@ function deshacerPago(cuotaId) {
     } catch (err) {
       showToast('⚠️ ' + err.message);
     }
+  });
+}
+
+// Ventana para registrar el pago de una cuota. Si lo que pagó no cubre el
+// total, queda guardado como pago parcial y se puede volver a completar
+// despues. `onExito` se llama despues de guardar (para refrescar la vista).
+function abrirPagarCuota(cuota, onExito) {
+  if (!cuota) return;
+  const yaPagado = Number(cuota.monto_pagado) || 0;
+  const saldo = Math.max(0, redondearCliente(Number(cuota.monto) - yaPagado));
+
+  openModal('Registrar pago', `
+    <div class="resumen-grid" style="margin-bottom:14px">
+      <div class="resumen-card"><div class="label">Monto de la cuota</div><div class="valor">${moneda(cuota.monto)}</div></div>
+      <div class="resumen-card ${saldo > 0 ? 'alerta' : 'ok'}"><div class="label">${yaPagado > 0 ? 'Falta para cancelarla' : 'A pagar'}</div><div class="valor">${moneda(saldo)}</div></div>
+    </div>
+    ${yaPagado > 0 ? `<div class="campo-ayuda" style="margin-bottom:10px">Ya tenía un pago parcial de ${moneda(yaPagado)}.</div>` : ''}
+    <div class="campo">
+      <label>¿Cuánto pagó ahora? *</label>
+      <input type="number" id="pg-monto" value="${saldo}" min="0.01" step="0.01">
+      <div class="campo-ayuda">Si pagó menos del total, ingresá lo que pagó: la cuota queda marcada como parcial y te muestra cuánto le falta.</div>
+    </div>
+    <button class="btn btn-exito btn-full" id="pg-guardar">💾 Registrar pago</button>
+  `, (body) => {
+    body.querySelector('#pg-monto').focus();
+    body.querySelector('#pg-guardar').onclick = async () => {
+      const monto = Number(body.querySelector('#pg-monto').value);
+      if (!monto || monto <= 0) { showToast('⚠️ Ingresá un monto válido'); return; }
+      try {
+        const actualizado = await api('PUT', `/api/cuotas/${cuota.id}/pagar`, { monto_pagado: monto });
+        const cuotaActualizada = (actualizado.cuotas || []).find((c) => String(c.id) === String(cuota.id));
+        const completa = cuotaActualizada ? cuotaActualizada.estado === 'pagada' : true;
+        showToast(completa ? '✅ Cuota cancelada' : '🟠 Pago parcial registrado');
+        closeModal();
+        if (onExito) await onExito();
+      } catch (err) {
+        showToast('⚠️ ' + err.message);
+      }
+    };
   });
 }
 
@@ -409,12 +457,15 @@ async function abrirDetalleCliente(clienteId) {
           <div class="cuota-info">
             <div>${p.tipo_pago === 'unico' ? 'Pago único' : 'Cuota N°' + c.numero} · ${fechaFmt(c.fecha_vencimiento)}</div>
             <div>${badgeEstadoCuota(c.estado_visual)}</div>
+            ${infoParcial(c)}
           </div>
           <div style="text-align:right">
             <div class="cuota-monto">${moneda(c.monto)}</div>
             ${c.estado === 'pendiente'
-              ? `<button class="btn btn-exito" style="margin-top:6px" data-marcar="${c.id}">✅ Pagada</button>`
-              : `<button class="btn btn-secundario" style="margin-top:6px" data-deshacer="${c.id}">↩️ Deshacer</button>`}
+              ? `<button class="btn btn-exito" style="margin-top:6px" data-marcar="${c.id}">💰 ${Number(c.monto_pagado) > 0 ? 'Completar' : 'Registrar pago'}</button>`
+              : c.estado === 'pagada'
+                ? `<button class="btn btn-secundario" style="margin-top:6px" data-deshacer="${c.id}">↩️ Deshacer</button>`
+                : ''}
             ${c.estado === 'pendiente' ? `<button class="btn btn-whatsapp" style="margin-top:6px" data-recordar="${c.id}">📲</button>` : ''}
           </div>
         </div>
@@ -428,6 +479,7 @@ async function abrirDetalleCliente(clienteId) {
           </div>
           <div>${badgeEstadoPrestamo(p.estado, p.cuotas.some(c => c.estado_visual === 'vencida'))}</div>
         </div>
+        ${p.estado === 'activo' ? `<div class="item-actions" style="margin-top:8px"><button class="btn btn-secundario" data-modificar-prestamo="${p.id}">✏️ Modificar préstamo</button></div>` : ''}
         <div style="margin-top:8px">${cuotasHtml}</div>
       </div>
     `;
@@ -455,11 +507,13 @@ async function abrirDetalleCliente(clienteId) {
       });
     };
     body.querySelectorAll('[data-marcar]').forEach((b) => {
-      b.onclick = async () => {
-        await api('PUT', `/api/cuotas/${b.dataset.marcar}/pagar`, {});
-        showToast('✅ Pago registrado');
-        closeModal();
-        await abrirDetalleCliente(clienteId);
+      b.onclick = () => {
+        let cuota = null;
+        for (const p of cliente.prestamos) {
+          cuota = p.cuotas.find((c) => String(c.id) === b.dataset.marcar);
+          if (cuota) break;
+        }
+        abrirPagarCuota(cuota, () => abrirDetalleCliente(clienteId));
       };
     });
     body.querySelectorAll('[data-deshacer]').forEach((b) => {
@@ -472,6 +526,9 @@ async function abrirDetalleCliente(clienteId) {
     });
     body.querySelectorAll('[data-recordar]').forEach((b) => {
       b.onclick = () => recordarWhatsApp(b.dataset.recordar);
+    });
+    body.querySelectorAll('[data-modificar-prestamo]').forEach((b) => {
+      b.onclick = () => abrirModificarPrestamo(b.dataset.modificarPrestamo, () => abrirDetalleCliente(clienteId));
     });
   });
 }
@@ -521,12 +578,15 @@ async function abrirDetallePrestamo(prestamoId) {
       <div class="cuota-info">
         <div>${p.tipo_pago === 'unico' ? 'Pago único' : 'Cuota N°' + c.numero} · ${fechaFmt(c.fecha_vencimiento)}</div>
         <div>${badgeEstadoCuota(c.estado_visual)}</div>
+        ${infoParcial(c)}
       </div>
       <div style="text-align:right">
         <div class="cuota-monto">${moneda(c.monto)}</div>
         ${c.estado === 'pendiente'
-          ? `<button class="btn btn-exito" style="margin-top:6px" data-marcar="${c.id}">✅ Pagada</button>`
-          : `<button class="btn btn-secundario" style="margin-top:6px" data-deshacer="${c.id}">↩️ Deshacer</button>`}
+          ? `<button class="btn btn-exito" style="margin-top:6px" data-marcar="${c.id}">💰 ${Number(c.monto_pagado) > 0 ? 'Completar' : 'Registrar pago'}</button>`
+          : c.estado === 'pagada'
+            ? `<button class="btn btn-secundario" style="margin-top:6px" data-deshacer="${c.id}">↩️ Deshacer</button>`
+            : ''}
         ${c.estado === 'pendiente' ? `<button class="btn btn-whatsapp" style="margin-top:6px" data-recordar="${c.id}">📲</button>` : ''}
       </div>
     </div>
@@ -543,12 +603,16 @@ async function abrirDetallePrestamo(prestamoId) {
     <div class="section-title" style="margin-top:0">Cuotas</div>
     ${cuotasHtml}
     <div class="item-actions" style="margin-top:14px">
+      ${p.estado === 'activo' ? `<button class="btn btn-secundario" id="p-modificar" style="flex:1">✏️ Modificar</button>` : ''}
       ${p.estado !== 'cancelado' ? `<button class="btn btn-secundario" id="p-cancelar" style="flex:1">🚫 Cancelar préstamo</button>` : ''}
       <button class="btn btn-peligro" id="p-borrar" style="flex:1">🗑️ Eliminar</button>
     </div>
   `, (body) => {
     body.querySelectorAll('[data-marcar]').forEach((b) => {
-      b.onclick = async () => { await api('PUT', `/api/cuotas/${b.dataset.marcar}/pagar`, {}); showToast('✅ Pago registrado'); closeModal(); await render(); };
+      b.onclick = () => {
+        const cuota = p.cuotas.find((c) => String(c.id) === b.dataset.marcar);
+        abrirPagarCuota(cuota, () => abrirDetallePrestamo(prestamoId));
+      };
     });
     body.querySelectorAll('[data-deshacer]').forEach((b) => {
       b.onclick = () => deshacerPago(b.dataset.deshacer);
@@ -556,6 +620,8 @@ async function abrirDetallePrestamo(prestamoId) {
     body.querySelectorAll('[data-recordar]').forEach((b) => {
       b.onclick = () => recordarWhatsApp(b.dataset.recordar);
     });
+    const btnModificar = body.querySelector('#p-modificar');
+    if (btnModificar) btnModificar.onclick = () => abrirModificarPrestamo(prestamoId, () => abrirDetallePrestamo(prestamoId));
     const btnCancelar = body.querySelector('#p-cancelar');
     if (btnCancelar) btnCancelar.onclick = () => {
       confirmarAccion('¿Cancelar este préstamo? Las cuotas pendientes dejarán de contar como activas.', 'Sí, cancelar', async () => {
@@ -625,6 +691,7 @@ async function abrirFormPrestamo() {
         <div class="campo">
           <label>Frecuencia</label>
           <select id="f-frecuencia">
+            <option value="diaria">Diaria</option>
             <option value="semanal">Semanal</option>
             <option value="quincenal">Quincenal</option>
             <option value="mensual" selected>Mensual</option>
@@ -716,6 +783,112 @@ async function abrirFormPrestamo() {
         state.view = 'prestamos';
         document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === 'prestamos'));
         await render();
+      } catch (err) {
+        showToast('⚠️ ' + err.message);
+      }
+    };
+  });
+}
+
+// Ventana para modificar/renegociar un prestamo activo: cambia la cantidad
+// de cuotas, la frecuencia y/o el interes sobre el SALDO que todavia falta
+// pagar. Las cuotas ya pagadas (o la parte ya pagada de una parcial) quedan
+// como estaban; el resto se reemplaza por las nuevas condiciones.
+async function abrirModificarPrestamo(prestamoId, volver) {
+  const [p, saldo] = await Promise.all([
+    api('GET', `/api/prestamos/${prestamoId}`),
+    api('GET', `/api/prestamos/${prestamoId}/saldo`),
+  ]);
+
+  if (saldo.saldo_capital <= 0) {
+    showToast('Este préstamo ya no tiene saldo pendiente para renegociar');
+    return;
+  }
+
+  openModal(`Modificar préstamo de ${p.cliente_nombre}`, `
+    <div class="help-box" style="margin-bottom:14px">
+      Saldo de capital pendiente: <b>${moneda(saldo.saldo_capital)}</b><br>
+      De los ${moneda(p.capital)} originales ya se recuperaron ${moneda(saldo.capital_recuperado)}.
+    </div>
+    <div class="campo">
+      <label>Interés sobre el saldo pendiente (%) *</label>
+      <input type="number" id="m-tasa" value="${p.tasa_interes}" min="0" step="0.01">
+    </div>
+    <div class="campo">
+      <label>Nueva forma de pago del saldo</label>
+      <div class="radio-group">
+        <div class="radio-opcion" data-tipo="unico">Pago único</div>
+        <div class="radio-opcion selected" data-tipo="cuotas">En cuotas</div>
+      </div>
+    </div>
+    <div id="m-cuotas-box">
+      <div class="fila-2">
+        <div class="campo">
+          <label>Cantidad de cuotas nuevas</label>
+          <input type="number" id="m-num-cuotas" value="4" min="1" step="1">
+        </div>
+        <div class="campo">
+          <label>Frecuencia</label>
+          <select id="m-frecuencia">
+            <option value="diaria">Diaria</option>
+            <option value="semanal">Semanal</option>
+            <option value="quincenal">Quincenal</option>
+            <option value="mensual" selected>Mensual</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="campo">
+      <label>Las cuotas nuevas arrancan a contar desde</label>
+      <input type="date" id="m-fecha" value="${hoyISO()}">
+    </div>
+    <div class="calc-preview" id="m-preview"></div>
+    <div class="campo-ayuda" style="margin:10px 0 14px">Las cuotas que ya estaban pagadas no se tocan. Las que todavía faltaban se reemplazan por estas nuevas condiciones.</div>
+    <button class="btn btn-primario btn-full" id="m-guardar">💾 Confirmar modificación</button>
+  `, (body) => {
+    let tipoPago = 'cuotas';
+
+    body.querySelectorAll('.radio-opcion').forEach((op) => {
+      op.onclick = () => {
+        body.querySelectorAll('.radio-opcion').forEach((o) => o.classList.remove('selected'));
+        op.classList.add('selected');
+        tipoPago = op.dataset.tipo;
+        body.querySelector('#m-cuotas-box').style.display = tipoPago === 'cuotas' ? 'block' : 'none';
+        actualizarPreview();
+      };
+    });
+
+    function actualizarPreview() {
+      const tasa = Number(body.querySelector('#m-tasa').value) || 0;
+      const nCuotas = tipoPago === 'cuotas' ? (Number(body.querySelector('#m-num-cuotas').value) || 1) : 1;
+      const montoTotal = saldo.saldo_capital * (1 + tasa / 100);
+      const ganancia = montoTotal - saldo.saldo_capital;
+      const cuotaMonto = montoTotal / nCuotas;
+      body.querySelector('#m-preview').innerHTML = `
+        <div><span>Nuevo total a cobrar (del saldo):</span><b>${moneda(montoTotal)}</b></div>
+        <div><span>Nueva ganancia (del saldo):</span><b>${moneda(ganancia)}</b></div>
+        ${tipoPago === 'cuotas' ? `<div><span>Cada cuota nueva:</span><b>${moneda(cuotaMonto)}</b></div>` : ''}
+      `;
+    }
+    body.querySelector('#m-tasa').addEventListener('input', actualizarPreview);
+    body.querySelector('#m-num-cuotas').addEventListener('input', actualizarPreview);
+    actualizarPreview();
+
+    body.querySelector('#m-guardar').onclick = async () => {
+      const tasa = body.querySelector('#m-tasa').value;
+      if (tasa === '') { showToast('⚠️ Falta el interés'); return; }
+      const payload = {
+        tasa_interes: Number(tasa) || 0,
+        tipo_pago: tipoPago,
+        num_cuotas: Number(body.querySelector('#m-num-cuotas').value) || 1,
+        frecuencia: body.querySelector('#m-frecuencia').value,
+        fecha_inicio: body.querySelector('#m-fecha').value || hoyISO(),
+      };
+      try {
+        await api('PUT', `/api/prestamos/${prestamoId}/modificar`, payload);
+        showToast('✅ Préstamo modificado');
+        if (volver) await volver();
+        else await render();
       } catch (err) {
         showToast('⚠️ ' + err.message);
       }
@@ -883,6 +1056,7 @@ async function abrirAceptarSolicitud(s) {
         <div class="campo">
           <label>Frecuencia</label>
           <select id="f-frecuencia">
+            <option value="diaria" ${s.frecuencia_preferida === 'diaria' ? 'selected' : ''}>Diaria</option>
             <option value="semanal" ${s.frecuencia_preferida === 'semanal' ? 'selected' : ''}>Semanal</option>
             <option value="quincenal" ${s.frecuencia_preferida === 'quincenal' ? 'selected' : ''}>Quincenal</option>
             <option value="mensual" ${(!s.frecuencia_preferida || s.frecuencia_preferida === 'mensual') ? 'selected' : ''}>Mensual</option>
