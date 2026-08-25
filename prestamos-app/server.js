@@ -12,6 +12,7 @@ const {
   generarFechasCuotas,
   estadoCuota,
   linkWhatsApp,
+  formatoMoneda,
 } = require('./utils');
 
 const app = express();
@@ -122,9 +123,29 @@ async function prestamoConCuotas(id) {
 async function actualizarEstadoPrestamo(prestamoId) {
   const prestamo = await uno('SELECT estado FROM prestamos WHERE id = $1', [prestamoId]);
   if (!prestamo || prestamo.estado === 'cancelado') return;
-  const cuotas = await q('SELECT estado FROM cuotas WHERE prestamo_id = $1', [prestamoId]);
+  // Las cuotas "canceladas" son historial de una renegociacion anterior (ver
+  // /api/prestamos/:id/modificar) y no cuentan para saber si el prestamo ya
+  // esta totalmente pagado.
+  const cuotas = await q("SELECT estado FROM cuotas WHERE prestamo_id = $1 AND estado != 'cancelada'", [prestamoId]);
   const todasPagadas = cuotas.length > 0 && cuotas.every((c) => c.estado === 'pagada');
   await pool.query('UPDATE prestamos SET estado = $1 WHERE id = $2', [todasPagadas ? 'pagado' : 'activo', prestamoId]);
+}
+
+// Calcula cuanto capital (del prestado originalmente) ya se recupero, sumando
+// proporcionalmente los pagos totales y parciales de cada cuota. Se usa para
+// saber cuanto saldo queda pendiente cuando se modifica/renegocia un prestamo.
+function capitalRecuperadoDe(cuotas) {
+  let total = 0;
+  for (const c of cuotas) {
+    if (c.estado === 'cancelada') continue;
+    const monto = Number(c.monto) || 0;
+    const capitalCuota = Number(c.capital) || 0;
+    const pagado = Number(c.monto_pagado) || 0;
+    if (monto <= 0) continue;
+    const proporcion = Math.min(1, pagado / monto);
+    total += capitalCuota * proporcion;
+  }
+  return redondear(total);
 }
 
 function manejarErrores(fn) {
@@ -142,8 +163,8 @@ app.get('/api/clientes', manejarErrores(async (req, res) => {
   const hoy = hoyISO();
   const clientes = await q(`
     SELECT c.*,
-      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' THEN cu.monto ELSE 0 END), 0) AS saldo_pendiente,
-      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' AND cu.fecha_vencimiento < $1 THEN cu.monto ELSE 0 END), 0) AS saldo_vencido,
+      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' THEN cu.monto - COALESCE(cu.monto_pagado, 0) ELSE 0 END), 0) AS saldo_pendiente,
+      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' AND cu.fecha_vencimiento < $1 THEN cu.monto - COALESCE(cu.monto_pagado, 0) ELSE 0 END), 0) AS saldo_vencido,
       COUNT(DISTINCT p.id)::int AS num_prestamos
     FROM clientes c
     LEFT JOIN prestamos p ON p.cliente_id = c.id AND p.estado != 'cancelado'
@@ -300,6 +321,113 @@ app.delete('/api/prestamos/:id', manejarErrores(async (req, res) => {
   res.status(204).end();
 }));
 
+// Saldo de capital pendiente de un prestamo (para mostrar antes de modificarlo)
+app.get('/api/prestamos/:id/saldo', manejarErrores(async (req, res) => {
+  const prestamo = await uno('SELECT * FROM prestamos WHERE id = $1', [req.params.id]);
+  if (!prestamo) return res.status(404).json({ error: 'Prestamo no encontrado' });
+  const cuotas = await cuotasDe(prestamo.id);
+  const capitalRecuperado = capitalRecuperadoDe(cuotas);
+  const saldoCapital = redondear(Number(prestamo.capital) - capitalRecuperado);
+  const activas = cuotas.filter((c) => c.estado !== 'cancelada');
+  res.json({
+    capital_original: Number(prestamo.capital),
+    capital_recuperado: capitalRecuperado,
+    saldo_capital: Math.max(0, saldoCapital),
+    cuotas_pagadas: activas.filter((c) => c.estado === 'pagada').length,
+    cuotas_pendientes: activas.filter((c) => c.estado === 'pendiente').length,
+  });
+}));
+
+// Modificar/renegociar un prestamo: cambia la cantidad de cuotas, la
+// frecuencia y/o el interes SOLO sobre el saldo de capital que todavia falta
+// pagar. Las cuotas que ya estaban pagadas (o pagadas parcialmente, en la
+// parte ya cobrada) no se tocan; las que faltaban se reemplazan por las
+// nuevas condiciones.
+app.put('/api/prestamos/:id/modificar', manejarErrores(async (req, res) => {
+  const prestamo = await uno('SELECT * FROM prestamos WHERE id = $1', [req.params.id]);
+  if (!prestamo) return res.status(404).json({ error: 'Prestamo no encontrado' });
+  if (prestamo.estado !== 'activo') {
+    return res.status(400).json({ error: 'Solo se pueden modificar préstamos activos' });
+  }
+
+  const { tipo_pago, num_cuotas, frecuencia, tasa_interes, fecha_inicio } = req.body || {};
+  const esUnico = tipo_pago !== 'cuotas';
+  const nCuotasNuevas = esUnico ? 1 : Math.max(1, parseInt(num_cuotas, 10) || 1);
+  const frecNueva = esUnico ? 'unico' : (frecuencia || 'mensual');
+  const tasaNueva = tasa_interes != null && tasa_interes !== '' ? Number(tasa_interes) : Number(prestamo.tasa_interes);
+  const inicioNuevo = fecha_inicio || hoyISO();
+
+  const todasCuotas = await cuotasDe(prestamo.id);
+  const capitalRecuperado = capitalRecuperadoDe(todasCuotas);
+  const saldoCapital = redondear(Number(prestamo.capital) - capitalRecuperado);
+
+  if (saldoCapital <= 0) {
+    return res.status(400).json({ error: 'Este préstamo ya no tiene saldo pendiente para renegociar' });
+  }
+
+  // Las cuotas que todavia no se terminaron de pagar quedan reemplazadas.
+  const cuotasAReemplazar = todasCuotas.filter((c) => c.estado === 'pendiente');
+  const ultimoNumero = todasCuotas.reduce((max, c) => Math.max(max, c.numero), 0);
+  for (const c of cuotasAReemplazar) {
+    await pool.query("UPDATE cuotas SET estado = 'cancelada' WHERE id = $1", [c.id]);
+  }
+
+  const nuevoMontoRestante = redondear(saldoCapital * (1 + tasaNueva / 100));
+  const nuevaGananciaRestante = redondear(nuevoMontoRestante - saldoCapital);
+
+  const fechas = generarFechasCuotas(inicioNuevo, nCuotasNuevas, frecNueva);
+  const montoCuotaBase = redondear(nuevoMontoRestante / nCuotasNuevas);
+  const capitalCuotaBase = redondear(saldoCapital / nCuotasNuevas);
+  const gananciaCuotaBase = redondear(nuevaGananciaRestante / nCuotasNuevas);
+
+  let sumaMonto = 0, sumaCapital = 0, sumaGanancia = 0;
+  for (let idx = 0; idx < fechas.length; idx++) {
+    const esUltima = idx === fechas.length - 1;
+    const monto = esUltima ? redondear(nuevoMontoRestante - sumaMonto) : montoCuotaBase;
+    const cap_c = esUltima ? redondear(saldoCapital - sumaCapital) : capitalCuotaBase;
+    const gan_c = esUltima ? redondear(nuevaGananciaRestante - sumaGanancia) : gananciaCuotaBase;
+    sumaMonto = redondear(sumaMonto + monto);
+    sumaCapital = redondear(sumaCapital + cap_c);
+    sumaGanancia = redondear(sumaGanancia + gan_c);
+    await pool.query(`
+      INSERT INTO cuotas (prestamo_id, numero, monto, capital, ganancia, fecha_vencimiento, estado)
+      VALUES ($1, $2, $3, $4, $5, $6, 'pendiente')
+    `, [prestamo.id, ultimoNumero + idx + 1, monto, cap_c, gan_c, fechas[idx]]);
+  }
+
+  // Renumera las cuotas activas (no canceladas) del 1 en adelante, para que
+  // no queden saltos raros en los numeros de cuota.
+  const activasOrdenadas = (await cuotasDe(prestamo.id))
+    .filter((c) => c.estado !== 'cancelada')
+    .sort((a, b) => (a.numero - b.numero) || a.fecha_vencimiento.localeCompare(b.fecha_vencimiento));
+  for (let i = 0; i < activasOrdenadas.length; i++) {
+    if (activasOrdenadas[i].numero !== i + 1) {
+      await pool.query('UPDATE cuotas SET numero = $1 WHERE id = $2', [i + 1, activasOrdenadas[i].id]);
+    }
+  }
+
+  const montoTotalFinal = redondear(activasOrdenadas.reduce((s, c) => s + Number(c.monto), 0));
+  const gananciaFinal = redondear(activasOrdenadas.reduce((s, c) => s + Number(c.ganancia), 0));
+  const notaExtra = `\n[Modificado el ${hoyISO()}: saldo de ${formatoMoneda(saldoCapital)} repartido en ${nCuotasNuevas} cuota(s) (${frecNueva}) al ${tasaNueva}% de interés]`;
+
+  await pool.query(
+    `UPDATE prestamos SET tasa_interes = $1, monto_total = $2, ganancia = $3, tipo_pago = $4, num_cuotas = $5, frecuencia = $6, notas = $7 WHERE id = $8`,
+    [
+      tasaNueva,
+      montoTotalFinal,
+      gananciaFinal,
+      activasOrdenadas.length > 1 ? 'cuotas' : 'unico',
+      activasOrdenadas.length,
+      frecNueva,
+      (prestamo.notas || '') + notaExtra,
+      prestamo.id,
+    ]
+  );
+  await actualizarEstadoPrestamo(prestamo.id);
+
+  res.json(await prestamoConCuotas(prestamo.id));
+}));
+
 // ---------- Cuotas ----------
 
 app.get('/api/cuotas', manejarErrores(async (req, res) => {
@@ -318,9 +446,31 @@ app.get('/api/cuotas', manejarErrores(async (req, res) => {
 app.put('/api/cuotas/:id/pagar', manejarErrores(async (req, res) => {
   const cuota = await uno('SELECT * FROM cuotas WHERE id = $1', [req.params.id]);
   if (!cuota) return res.status(404).json({ error: 'Cuota no encontrada' });
-  const montoPagado = req.body && req.body.monto_pagado != null ? Number(req.body.monto_pagado) : cuota.monto;
-  const fechaPago = (req.body && req.body.fecha_pago) || hoyISO();
-  await pool.query("UPDATE cuotas SET estado = 'pagada', fecha_pago = $1, monto_pagado = $2 WHERE id = $3", [fechaPago, montoPagado, cuota.id]);
+  if (cuota.estado === 'cancelada') return res.status(400).json({ error: 'Esta cuota fue reemplazada por una renegociación y ya no se puede pagar' });
+
+  // Pagos parciales: si lo que se ingresa no cubre el total de la cuota, se
+  // guarda igual (sumado a lo que ya se habia pagado antes) pero la cuota
+  // sigue "pendiente" hasta cubrir el monto completo.
+  const yaPagado = Number(cuota.monto_pagado) || 0;
+  const saldoActual = redondear(Number(cuota.monto) - yaPagado);
+  const montoIngresado = req.body && req.body.monto_pagado != null
+    ? Number(req.body.monto_pagado)
+    : saldoActual;
+
+  if (!montoIngresado || montoIngresado <= 0) {
+    const err = new Error('El monto pagado debe ser mayor a 0');
+    err.status = 400;
+    throw err;
+  }
+
+  const nuevoAcumulado = redondear(yaPagado + montoIngresado);
+  const quedaCompleta = nuevoAcumulado >= redondear(Number(cuota.monto) - 0.01);
+  const fechaPago = quedaCompleta ? ((req.body && req.body.fecha_pago) || hoyISO()) : cuota.fecha_pago;
+
+  await pool.query(
+    "UPDATE cuotas SET estado = $1, fecha_pago = $2, monto_pagado = $3 WHERE id = $4",
+    [quedaCompleta ? 'pagada' : 'pendiente', fechaPago, nuevoAcumulado, cuota.id]
+  );
   await actualizarEstadoPrestamo(cuota.prestamo_id);
   res.json(await prestamoConCuotas(cuota.prestamo_id));
 }));
@@ -444,9 +594,9 @@ app.get('/api/dashboard', manejarErrores(async (req, res) => {
     SELECT
       COALESCE(SUM(CASE WHEN cu.estado = 'pagada' THEN cu.capital ELSE 0 END), 0) AS capital_recuperado,
       COALESCE(SUM(CASE WHEN cu.estado = 'pagada' THEN cu.ganancia ELSE 0 END), 0) AS ganancia_cobrada,
-      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' THEN cu.monto ELSE 0 END), 0) AS por_cobrar,
-      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' AND cu.fecha_vencimiento < $1 THEN cu.monto ELSE 0 END), 0) AS vencido,
-      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' AND cu.fecha_vencimiento = $1 THEN cu.monto ELSE 0 END), 0) AS vence_hoy
+      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' THEN cu.monto - COALESCE(cu.monto_pagado, 0) ELSE 0 END), 0) AS por_cobrar,
+      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' AND cu.fecha_vencimiento < $1 THEN cu.monto - COALESCE(cu.monto_pagado, 0) ELSE 0 END), 0) AS vencido,
+      COALESCE(SUM(CASE WHEN cu.estado = 'pendiente' AND cu.fecha_vencimiento = $1 THEN cu.monto - COALESCE(cu.monto_pagado, 0) ELSE 0 END), 0) AS vence_hoy
     FROM cuotas cu JOIN prestamos p ON p.id = cu.prestamo_id
     WHERE p.estado != 'cancelado'
   `, [hoy]);
