@@ -470,6 +470,7 @@ async function abrirDetalleCliente(clienteId) {
           </div>
         </div>
       `).join('');
+      const sinPagos = p.cuotas.every((c) => c.estado === 'pendiente' && (Number(c.monto_pagado) || 0) === 0);
       return `
       <div class="item-card">
         <div class="item-card-top">
@@ -479,7 +480,11 @@ async function abrirDetalleCliente(clienteId) {
           </div>
           <div>${badgeEstadoPrestamo(p.estado, p.cuotas.some(c => c.estado_visual === 'vencida'))}</div>
         </div>
-        ${p.estado === 'activo' ? `<div class="item-actions" style="margin-top:8px"><button class="btn btn-secundario" data-modificar-prestamo="${p.id}">✏️ Modificar préstamo</button></div>` : ''}
+        <div class="item-actions" style="margin-top:8px">
+          ${p.estado === 'activo' && sinPagos ? `<button class="btn btn-secundario" data-editar-prestamo="${p.id}">✏️ Editar préstamo</button>` : ''}
+          ${p.estado === 'activo' && !sinPagos ? `<button class="btn btn-secundario" data-modificar-prestamo="${p.id}">✏️ Modificar préstamo</button>` : ''}
+          <button class="btn btn-peligro" data-borrar-prestamo="${p.id}">🗑️ Eliminar crédito</button>
+        </div>
         <div style="margin-top:8px">${cuotasHtml}</div>
       </div>
     `;
@@ -530,6 +535,18 @@ async function abrirDetalleCliente(clienteId) {
     body.querySelectorAll('[data-modificar-prestamo]').forEach((b) => {
       b.onclick = () => abrirModificarPrestamo(b.dataset.modificarPrestamo, () => abrirDetalleCliente(clienteId));
     });
+    body.querySelectorAll('[data-editar-prestamo]').forEach((b) => {
+      b.onclick = () => abrirEditarPrestamo(b.dataset.editarPrestamo, () => abrirDetalleCliente(clienteId));
+    });
+    body.querySelectorAll('[data-borrar-prestamo]').forEach((b) => {
+      b.onclick = () => {
+        confirmarAccion('Esto borra este crédito y todas sus cuotas para siempre. El cliente NO se borra, solo este préstamo. ¿Estás seguro?', 'Sí, eliminar', async () => {
+          await api('DELETE', `/api/prestamos/${b.dataset.borrarPrestamo}`);
+          showToast('Crédito eliminado');
+          await abrirDetalleCliente(clienteId);
+        });
+      };
+    });
   });
 }
 
@@ -573,6 +590,7 @@ async function renderPrestamos(app) {
 
 async function abrirDetallePrestamo(prestamoId) {
   const p = await api('GET', `/api/prestamos/${prestamoId}`);
+  const sinPagos = p.cuotas.every((c) => c.estado === 'pendiente' && (Number(c.monto_pagado) || 0) === 0);
   const cuotasHtml = p.cuotas.map((c) => `
     <div class="cuota-fila">
       <div class="cuota-info">
@@ -603,9 +621,10 @@ async function abrirDetallePrestamo(prestamoId) {
     <div class="section-title" style="margin-top:0">Cuotas</div>
     ${cuotasHtml}
     <div class="item-actions" style="margin-top:14px">
-      ${p.estado === 'activo' ? `<button class="btn btn-secundario" id="p-modificar" style="flex:1">✏️ Modificar</button>` : ''}
+      ${p.estado === 'activo' && sinPagos ? `<button class="btn btn-secundario" id="p-editar" style="flex:1">✏️ Editar</button>` : ''}
+      ${p.estado === 'activo' && !sinPagos ? `<button class="btn btn-secundario" id="p-modificar" style="flex:1">✏️ Modificar</button>` : ''}
       ${p.estado !== 'cancelado' ? `<button class="btn btn-secundario" id="p-cancelar" style="flex:1">🚫 Cancelar préstamo</button>` : ''}
-      <button class="btn btn-peligro" id="p-borrar" style="flex:1">🗑️ Eliminar</button>
+      <button class="btn btn-peligro" id="p-borrar" style="flex:1">🗑️ Eliminar crédito</button>
     </div>
   `, (body) => {
     body.querySelectorAll('[data-marcar]').forEach((b) => {
@@ -620,6 +639,8 @@ async function abrirDetallePrestamo(prestamoId) {
     body.querySelectorAll('[data-recordar]').forEach((b) => {
       b.onclick = () => recordarWhatsApp(b.dataset.recordar);
     });
+    const btnEditar = body.querySelector('#p-editar');
+    if (btnEditar) btnEditar.onclick = () => abrirEditarPrestamo(prestamoId, () => abrirDetallePrestamo(prestamoId));
     const btnModificar = body.querySelector('#p-modificar');
     if (btnModificar) btnModificar.onclick = () => abrirModificarPrestamo(prestamoId, () => abrirDetallePrestamo(prestamoId));
     const btnCancelar = body.querySelector('#p-cancelar');
@@ -632,10 +653,10 @@ async function abrirDetallePrestamo(prestamoId) {
       });
     };
     body.querySelector('#p-borrar').onclick = () => {
-      confirmarAccion('Esto borra el préstamo y todas sus cuotas para siempre. ¿Estás seguro?', 'Sí, eliminar', async () => {
+      confirmarAccion('Esto borra este crédito y todas sus cuotas para siempre. El cliente NO se borra, solo este préstamo. ¿Estás seguro?', 'Sí, eliminar', async () => {
         await api('DELETE', `/api/prestamos/${prestamoId}`);
         closeModal();
-        showToast('Préstamo eliminado');
+        showToast('Crédito eliminado');
         await render();
       });
     };
@@ -783,6 +804,114 @@ async function abrirFormPrestamo() {
         state.view = 'prestamos';
         document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === 'prestamos'));
         await render();
+      } catch (err) {
+        showToast('⚠️ ' + err.message);
+      }
+    };
+  });
+}
+
+// Ventana para editar un prestamo que todavia no tiene ningun pago (corrige
+// un error de carga: monto, interes, cuotas, frecuencia o fecha). Si ya tiene
+// pagos, el backend rechaza la edicion y hay que usar "Modificar" en su lugar.
+async function abrirEditarPrestamo(prestamoId, volver) {
+  const p = await api('GET', `/api/prestamos/${prestamoId}`);
+  const tipoActual = p.tipo_pago === 'cuotas' ? 'cuotas' : 'unico';
+
+  openModal(`Editar préstamo de ${p.cliente_nombre}`, `
+    <div class="campo-ayuda" style="margin-bottom:10px">Esto corrige los datos del préstamo (todavía no tiene ningún pago registrado).</div>
+    <div class="fila-2">
+      <div class="campo">
+        <label>Capital prestado *</label>
+        <input type="number" id="e-capital" value="${p.capital}" min="0" step="0.01">
+      </div>
+      <div class="campo">
+        <label>Interés (%) *</label>
+        <input type="number" id="e-tasa" value="${p.tasa_interes}" min="0" step="0.01">
+      </div>
+    </div>
+    <div class="campo">
+      <label>Forma de pago</label>
+      <div class="radio-group">
+        <div class="radio-opcion ${tipoActual === 'unico' ? 'selected' : ''}" data-tipo="unico">Pago único</div>
+        <div class="radio-opcion ${tipoActual === 'cuotas' ? 'selected' : ''}" data-tipo="cuotas">En cuotas</div>
+      </div>
+    </div>
+    <div id="e-cuotas-box" style="display:${tipoActual === 'cuotas' ? 'block' : 'none'}">
+      <div class="fila-2">
+        <div class="campo">
+          <label>Cantidad de cuotas</label>
+          <input type="number" id="e-num-cuotas" value="${p.num_cuotas || 4}" min="2" step="1">
+        </div>
+        <div class="campo">
+          <label>Frecuencia</label>
+          <select id="e-frecuencia">
+            <option value="diaria" ${p.frecuencia === 'diaria' ? 'selected' : ''}>Diaria</option>
+            <option value="semanal" ${p.frecuencia === 'semanal' ? 'selected' : ''}>Semanal</option>
+            <option value="quincenal" ${p.frecuencia === 'quincenal' ? 'selected' : ''}>Quincenal</option>
+            <option value="mensual" ${(!p.frecuencia || p.frecuencia === 'mensual') ? 'selected' : ''}>Mensual</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="campo">
+      <label>Fecha del préstamo</label>
+      <input type="date" id="e-fecha" value="${p.fecha_inicio}">
+    </div>
+    <div class="campo">
+      <label>Notas (opcional)</label>
+      <textarea id="e-notas" rows="2">${escapeHtml(p.notas || '')}</textarea>
+    </div>
+    <div class="calc-preview" id="e-preview"></div>
+    <button class="btn btn-primario btn-full" id="e-guardar" style="margin-top:14px">💾 Guardar cambios</button>
+  `, (body) => {
+    let tipoPago = tipoActual;
+
+    body.querySelectorAll('.radio-opcion').forEach((op) => {
+      op.onclick = () => {
+        body.querySelectorAll('.radio-opcion').forEach((o) => o.classList.remove('selected'));
+        op.classList.add('selected');
+        tipoPago = op.dataset.tipo;
+        body.querySelector('#e-cuotas-box').style.display = tipoPago === 'cuotas' ? 'block' : 'none';
+        actualizarPreview();
+      };
+    });
+
+    function actualizarPreview() {
+      const capital = Number(body.querySelector('#e-capital').value) || 0;
+      const tasa = Number(body.querySelector('#e-tasa').value) || 0;
+      const nCuotas = tipoPago === 'cuotas' ? (Number(body.querySelector('#e-num-cuotas').value) || 1) : 1;
+      const montoTotal = capital * (1 + tasa / 100);
+      const ganancia = montoTotal - capital;
+      const cuotaMonto = montoTotal / nCuotas;
+      body.querySelector('#e-preview').innerHTML = `
+        <div><span>Total a cobrar:</span><b>${moneda(montoTotal)}</b></div>
+        <div><span>Ganancia:</span><b>${moneda(ganancia)}</b></div>
+        ${tipoPago === 'cuotas' ? `<div><span>Cada cuota:</span><b>${moneda(cuotaMonto)}</b></div>` : ''}
+      `;
+    }
+    body.querySelector('#e-capital').addEventListener('input', actualizarPreview);
+    body.querySelector('#e-tasa').addEventListener('input', actualizarPreview);
+    body.querySelector('#e-num-cuotas').addEventListener('input', actualizarPreview);
+    actualizarPreview();
+
+    body.querySelector('#e-guardar').onclick = async () => {
+      const capital = Number(body.querySelector('#e-capital').value);
+      if (!capital || capital <= 0) { showToast('⚠️ Falta el capital'); return; }
+      const payload = {
+        capital,
+        tasa_interes: Number(body.querySelector('#e-tasa').value) || 0,
+        tipo_pago: tipoPago,
+        num_cuotas: Number(body.querySelector('#e-num-cuotas').value) || 1,
+        frecuencia: body.querySelector('#e-frecuencia').value,
+        fecha_inicio: body.querySelector('#e-fecha').value || hoyISO(),
+        notas: body.querySelector('#e-notas').value.trim(),
+      };
+      try {
+        await api('PUT', `/api/prestamos/${prestamoId}/editar`, payload);
+        showToast('✅ Préstamo actualizado');
+        if (volver) await volver();
+        else await render();
       } catch (err) {
         showToast('⚠️ ' + err.message);
       }
